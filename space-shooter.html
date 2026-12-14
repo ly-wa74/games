@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Space Shooter</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #05060f; overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif; touch-action: none; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100%; max-height: 100%; display: block; box-shadow: 0 0 40px rgba(0,0,0,.7); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="640"></canvas></div>
+<script>
+'use strict';
+// ============================================================
+// Space Shooter — HTML5 Canvas pur, aucune bibliothèque externe
+// ============================================================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+function fit() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = (W * s) + 'px'; canvas.style.height = (H * s) + 'px';
+}
+window.addEventListener('resize', fit); fit();
+
+// ---------- Audio : lasers et explosions synthétisés ----------
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}
+function beep(freq, dur, type = 'square', vol = 0.12, slide = 0) {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), audioCtx.currentTime + dur);
+  g.gain.setValueAtTime(vol, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + dur);
+}
+function noise(dur, vol = 0.25) {
+  if (!audioCtx) return;
+  const n = audioCtx.sampleRate * dur, buf = audioCtx.createBuffer(1, n, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const src = audioCtx.createBufferSource(), g = audioCtx.createGain();
+  src.buffer = buf; g.gain.value = vol;
+  src.connect(g); g.connect(audioCtx.destination); src.start();
+}
+const sfxLaser = () => beep(880, 0.12, 'sawtooth', 0.07, -600);
+const sfxEnemyShot = () => beep(240, 0.15, 'square', 0.06, -100);
+const sfxHit = () => noise(0.08, 0.15);
+function sfxExplosion(big) { noise(big ? 0.5 : 0.25, big ? 0.35 : 0.2); beep(big ? 90 : 160, big ? 0.4 : 0.2, 'triangle', 0.15, -60); }
+const sfxWave = () => { beep(523, 0.1, 'square', 0.1); setTimeout(() => beep(659, 0.1, 'square', 0.1), 100); setTimeout(() => beep(784, 0.15, 'square', 0.1), 200); };
+const sfxPower = () => { beep(659, 0.08, 'square', 0.1); setTimeout(() => beep(988, 0.12, 'square', 0.1), 80); };
+const sfxOver = () => { beep(300, 0.4, 'sawtooth', 0.15, -200); setTimeout(() => beep(150, 0.6, 'triangle', 0.15, -100), 200); };
+
+// ---------- État ----------
+const STATE = { MENU: 0, PLAY: 1, DEAD: 2 };
+let state = STATE.MENU, frame = 0, shake = 0;
+let score = 0, best = (() => { try { return Number(localStorage.getItem('ss_best') || 0); } catch (e) { return 0; } })();
+let wave = 0, waveTimer = 0, spawnQueue = [], enemiesLeft = 0, betweenWaves = 0;
+let deadAt = 0;
+
+// ---------- Vaisseau du joueur ----------
+const ship = { x: W / 2, y: H - 110, w: 44, h: 40, speed: 6.5, cooldown: 0, fireRate: 14,
+  inv: 0, lives: 3, power: 0, powerT: 0, thrustT: 0 };
+let bullets = [], enemies = [], enemyBullets = [], particles = [], powerups = [], stars3D = [];
+
+// Champ d'étoiles en mouvement (profondeur)
+stars3D = Array.from({ length: 120 }, () => ({
+  x: Math.random() * W, y: Math.random() * H,
+  z: 0.2 + Math.random() * 2.4, tw: Math.random() * Math.PI * 2
+}));
+
+function resetGame() {
+  score = 0; wave = 0; waveTimer = 0; betweenWaves = 60;
+  bullets = []; enemies = []; enemyBullets = []; particles = []; powerups = []; spawnQueue = [];
+  ship.x = W / 2; ship.y = H - 110; ship.lives = 3; ship.inv = 90; ship.power = 0; ship.powerT = 0; ship.cooldown = 0;
+}
+
+// ---------- Vagues ----------
+function startWave() {
+  wave++;
+  const n = 4 + Math.floor(wave * 1.5);                 // ennemis par vague croissants
+  spawnQueue = [];
+  for (let i = 0; i < n; i++) {
+    let type = 'grunt';
+    const r = Math.random();
+    if (wave >= 2 && r < 0.15 + wave * 0.01) type = 'zig';
+    else if (wave >= 3 && r < 0.35) type = 'tank';
+    spawnQueue.push({ type, delay: i * Math.max(18, 50 - wave * 2) });
+  }
+  enemiesLeft = n;
+  addToast('VAGUE ' + wave + ' — ' + n + ' ennemis', '#7ec8ff');
+  sfxWave();
+}
+function enemyStats(type) {
+  const hpBoost = Math.floor(wave / 4);
+  if (type === 'tank')  return { w: 62, h: 50, hp: 5 + hpBoost, speed: 1.1 + wave * 0.02, color: '#e05a3a', pts: 30, shoot: 90 };
+  if (type === 'zig')   return { w: 40, h: 36, hp: 2 + hpBoost, speed: 2.6 + wave * 0.05, color: '#b06ae0', pts: 20, shoot: 110 };
+  return { w: 44, h: 38, hp: 1 + Math.floor(wave / 6), speed: 1.7 + wave * 0.04, color: '#4dd97a', pts: 10, shoot: 140 };
+}
+function spawnEnemy(type) {
+  const s = enemyStats(type);
+  enemies.push({ type, x: 60 + Math.random() * (W - 120), y: -50, vy: s.speed, phase: Math.random() * Math.PI * 2,
+    hp: s.hp, maxHp: s.hp, w: s.w, h: s.h, color: s.color, pts: s.pts, shootT: s.shoot * (0.5 + Math.random() * 0.7),
+    shootRate: s.shoot, entering: true });
+}
+
+// ---------- Particules / explosions ----------
+function burst(x, y, color, n, big) {
+  for (let i = 0; i < n; i++) particles.push({
+    x, y, vx: (Math.random() - 0.5) * (big ? 10 : 6), vy: (Math.random() - 0.5) * (big ? 10 : 6),
+    life: (big ? 30 : 18) + Math.random() * 15, color, size: 2 + Math.random() * (big ? 5 : 3)
+  });
+}
+let toasts = [];
+function addToast(text, color, life = 120) { toasts.push({ text, color, life }); }
+
+// ---------- Entrées ----------
+const keys = {};
+document.addEventListener('keydown', e => {
+  ensureAudio();
+  keys[e.code] = true;
+  if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+  if (state === STATE.MENU || (state === STATE.DEAD && frame - deadAt > 40)) { resetGame(); state = STATE.PLAY; }
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// Tactile : glisser pour piloter, toucher à deux doigts / maintenir pour tirer
+let touchFiring = false, touchX = null, touchY = null;
+canvas.addEventListener('pointerdown', e => {
+  ensureAudio();
+  if (state === STATE.MENU || (state === STATE.DEAD && frame - deadAt > 40)) { resetGame(); state = STATE.PLAY; return; }
+  touchFiring = true;
+  const r = canvas.getBoundingClientRect();
+  touchX = (e.clientX - r.left) / r.width * W; touchY = (e.clientY - r.top) / r.height * H;
+});
+canvas.addEventListener('pointermove', e => {
+  if (touchX === null) return;
+  const r = canvas.getBoundingClientRect();
+  touchX = (e.clientX - r.left) / r.width * W; touchY = (e.clientY - r.top) / r.height * H;
+});
+canvas.addEventListener('pointerup', () => { touchFiring = false; touchX = null; });
+canvas.addEventListener('pointerleave', () => { touchFiring = false; touchX = null; });
+
+function shoot() {
+  const p = ship.power;
+  const mk = (dx, angle) => bullets.push({ x: ship.x + dx, y: ship.y - 22, vx: angle * 2.2, vy: -11, r: 4 });
+  if (p >= 2) { mk(-14, -0.35); mk(14, 0.35); mk(0, 0); }
+  else if (p >= 1) { mk(-10, 0); mk(10, 0); }
+  else mk(0, 0);
+  sfxLaser();
+}
+
+// ---------- Update ----------
+function update() {
+  frame++;
+  // Étoiles : défilement continu, accéléré en jeu
+  const sv = state === STATE.PLAY ? 1 : 0.4;
+  stars3D.forEach(s => {
+    s.y += s.z * sv * 1.6; s.tw += 0.05;
+    if (s.y > H) { s.y = -4; s.x = Math.random() * W; }
+  });
+
+  if (state === STATE.PLAY) {
+    // Déplacement précis : clavier (flèches/WASD) ou pointeur
+    let dx = 0, dy = 0;
+    if (keys.ArrowLeft || keys.KeyA) dx -= 1;
+    if (keys.ArrowRight || keys.KeyD) dx += 1;
+    if (keys.ArrowUp || keys.KeyW) dy -= 1;
+    if (keys.ArrowDown || keys.KeyS) dy += 1;
+    const diag = dx && dy ? 0.7071 : 1;
+    ship.x += dx * ship.speed * diag; ship.y += dy * ship.speed * diag;
+    if (touchX !== null) { ship.x += (touchX - ship.x) * 0.25; ship.y += (touchY - 60 - ship.y) * 0.25; }
+    ship.x = Math.max(24, Math.min(W - 24, ship.x));
+    ship.y = Math.max(80, Math.min(H - 40, ship.y));
+    if (dx || dy) ship.thrustT += 0.4; else ship.thrustT += 0.15;
+
+    // Tir : Espace ou maintien tactile, cadence limitée
+    ship.cooldown--;
+    if ((keys.Space || touchFiring) && ship.cooldown <= 0) { shoot(); ship.cooldown = ship.fireRate - Math.min(5, Math.floor(wave / 5)); }
+
+    if (ship.powerT > 0) { ship.powerT--; if (ship.powerT === 0) { ship.power = 0; addToast('Arme revenue à la normale', '#aebadf', 60); } }
+    if (ship.inv > 0) ship.inv--;
+
+    // Vagues
+    if (spawnQueue.length) {
+      spawnQueue.forEach(q => q.delay--);
+      spawnQueue = spawnQueue.filter(q => { if (q.delay <= 0) { spawnEnemy(q.type); return false; } return true; });
+    } else if (!enemies.length) {
+      betweenWaves--;
+      if (betweenWaves <= 0) { betweenWaves = 120; startWave(); }
+      else if (betweenWaves === 60) addToast('Vague ' + (wave + 1) + ' dans quelques secondes...', '#aebadf', 55);
+    }
+
+    // Balles du joueur
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.x += b.vx; b.y += b.vy;
+      if (b.y < -20 || b.x < -20 || b.x > W + 20) { bullets.splice(i, 1); continue; }
+      for (let j = enemies.length - 1; j >= 0; j--) {
+        const e = enemies[j];
+        if (Math.abs(b.x - e.x) < e.w / 2 + b.r && Math.abs(b.y - e.y) < e.h / 2 + b.r) {
+          bullets.splice(i, 1);
+          e.hp--; sfxHit();
+          burst(b.x, b.y, '#ffd94a', 4, false);
+          if (e.hp <= 0) {
+            enemies.splice(j, 1); enemiesLeft--;
+            score += e.pts; sfxExplosion(e.type === 'tank');
+            burst(e.x, e.y, e.color, e.type === 'tank' ? 26 : 14, e.type === 'tank');
+            burst(e.x, e.y, '#ffaa33', 8, false);
+            shake = Math.max(shake, e.type === 'tank' ? 8 : 3);
+            if (Math.random() < (e.type === 'tank' ? 0.5 : 0.08)) {
+              powerups.push({ x: e.x, y: e.y, vy: 2, kind: Math.random() < 0.5 ? 'weapon' : 'life' });
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    // Ennemis
+    for (let i = enemies.length - 1; i >= 0; i--) {
+      const e = enemies[i];
+      if (e.entering) {
+        e.y += 2.4;
+        if (e.y >= 70 + Math.random() * 0) { e.entering = false; e.targetY = 60 + Math.random() * 90; }
+      } else {
+        e.phase += 0.05;
+        e.y += Math.sin(e.phase) * 0.8 + (e.y < (e.targetY || 90) ? 1 : 0);
+        e.x += Math.sin(e.phase * (e.type === 'zig' ? 2.2 : 1)) * (e.type === 'zig' ? 4.5 : 1.6);
+        e.x = Math.max(30, Math.min(W - 30, e.x));
+      }
+      // Tir ennemi
+      e.shootT--;
+      if (e.shootT <= 0 && !e.entering) {
+        e.shootT = e.shootRate * (0.7 + Math.random() * 0.6);
+        const ang = Math.atan2(ship.y - e.y, ship.x - e.x);
+        enemyBullets.push({ x: e.x, y: e.y + e.h / 2, vx: Math.cos(ang) * 4.5, vy: Math.sin(ang) * 4.5 });
+        sfxEnemyShot();
+      }
+      // Collision avec le joueur
+      if (ship.inv <= 0 && Math.abs(e.x - ship.x) < (e.w + ship.w) / 2 - 8 && Math.abs(e.y - ship.y) < (e.h + ship.h) / 2 - 8) {
+        damagePlayer();
+        e.hp -= 2; if (e.hp <= 0) { enemies.splice(i, 1); enemiesLeft--; burst(e.x, e.y, e.color, 14, false); sfxExplosion(false); }
+        continue;
+      }
+      if (e.y > H + 60) { enemies.splice(i, 1); enemiesLeft--; }
+    }
+
+    // Balles ennemies
+    for (let i = enemyBullets.length - 1; i >= 0; i--) {
+      const b = enemyBullets[i];
+      b.x += b.vx; b.y += b.vy;
+      if (b.y > H + 20 || b.y < -20 || b.x < -20 || b.x > W + 20) { enemyBullets.splice(i, 1); continue; }
+      if (ship.inv <= 0 && Math.abs(b.x - ship.x) < 16 && Math.abs(b.y - ship.y) < 16) {
+        enemyBullets.splice(i, 1); damagePlayer();
+      }
+    }
+
+    // Bonus
+    for (let i = powerups.length - 1; i >= 0; i--) {
+      const u = powerups[i];
+      u.y += u.vy;
+      if (u.y > H + 30) { powerups.splice(i, 1); continue; }
+      if (Math.abs(u.x - ship.x) < 30 && Math.abs(u.y - ship.y) < 30) {
+        powerups.splice(i, 1); sfxPower();
+        if (u.kind === 'weapon') { ship.power = Math.min(2, ship.power + 1); ship.powerT = 600; addToast('ARME AMÉLIORÉE !', '#ffd94a'); }
+        else { ship.lives = Math.min(5, ship.lives + 1); addToast('+1 VIE !', '#7ef29a'); }
+        burst(u.x, u.y, '#7ef29a', 10, false);
+      }
+    }
+  }
+
+  // Particules
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.96; p.vy *= 0.96; p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = toasts.length - 1; i >= 0; i--) { toasts[i].life--; if (toasts[i].life <= 0) toasts.splice(i, 1); }
+  if (shake > 0) shake *= 0.88;
+}
+
+function damagePlayer() {
+  ship.lives--; ship.inv = 100; sfxExplosion(true); shake = 14;
+  burst(ship.x, ship.y, '#ff6b6b', 22, true);
+  if (ship.power > 0) { ship.power = 0; ship.powerT = 0; }
+  if (ship.lives <= 0) {
+    state = STATE.DEAD; deadAt = frame; sfxOver();
+    best = Math.max(best, score);
+    try { localStorage.setItem('ss_best', String(best)); } catch (e) {}
+    burst(ship.x, ship.y, '#ffaa33', 40, true);
+  }
+}
+
+// ---------- Draw ----------
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#05060f'); g.addColorStop(0.6, '#0a0f2a'); g.addColorStop(1, '#141033');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // Nébuleuse discrète
+  const n = ctx.createRadialGradient(W * 0.75, H * 0.3, 20, W * 0.75, H * 0.3, 320);
+  n.addColorStop(0, 'rgba(90,40,140,0.18)'); n.addColorStop(1, 'rgba(90,40,140,0)');
+  ctx.fillStyle = n; ctx.fillRect(0, 0, W, H);
+  // Étoiles
+  stars3D.forEach(s => {
+    ctx.globalAlpha = 0.3 + 0.7 * Math.abs(Math.sin(s.tw)) * Math.min(1, s.z / 2.4);
+    ctx.fillStyle = s.z > 1.8 ? '#cfe4ff' : '#ffffff';
+    ctx.fillRect(s.x, s.y, s.z * 0.9 + 0.6, s.z * 0.9 + 0.6);
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawShip() {
+  if (state !== STATE.PLAY) return;
+  const blink = ship.inv > 0 && Math.floor(frame / 4) % 2 === 0;
+  if (blink) return;
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  // Réacteur (flammes animées)
+  const fl = 12 + Math.sin(ship.thrustT * 3) * 5 + (keys.ArrowUp || keys.KeyW ? 6 : 0);
+  const fg = ctx.createLinearGradient(0, 16, 0, 16 + fl);
+  fg.addColorStop(0, '#66d9ff'); fg.addColorStop(0.5, '#3a8fd9'); fg.addColorStop(1, 'rgba(58,143,217,0)');
+  ctx.fillStyle = fg;
+  ctx.beginPath(); ctx.moveTo(-8, 16); ctx.lineTo(0, 16 + fl); ctx.lineTo(8, 16); ctx.fill();
+  // Ailes
+  ctx.fillStyle = '#1f6fb8';
+  ctx.beginPath(); ctx.moveTo(-22, 12); ctx.lineTo(-6, -2); ctx.lineTo(-6, 14); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(22, 12); ctx.lineTo(6, -2); ctx.lineTo(6, 14); ctx.fill();
+  // Corps
+  const bg = ctx.createLinearGradient(0, -22, 0, 18);
+  bg.addColorStop(0, '#e8f2ff'); bg.addColorStop(0.5, '#9db8d9'); bg.addColorStop(1, '#5b77a0');
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.moveTo(0, -22); ctx.lineTo(10, 4); ctx.lineTo(7, 16); ctx.lineTo(-7, 16); ctx.lineTo(-10, 4); ctx.closePath(); ctx.fill();
+  // Cockpit
+  ctx.fillStyle = '#66d9ff';
+  ctx.beginPath(); ctx.ellipse(0, -4, 4.5, 8, 0, 0, Math.PI * 2); ctx.fill();
+  // Indicateur d'arme améliorée
+  if (ship.power > 0) {
+    ctx.fillStyle = '#ffd94a';
+    ctx.fillRect(-16, 2, 5, 8); ctx.fillRect(11, 2, 5, 8);
+  }
+  ctx.restore();
+}
+
+function drawEnemies() {
+  enemies.forEach(e => {
+    ctx.save(); ctx.translate(e.x, e.y);
+    if (e.type === 'tank') {
+      ctx.fillStyle = '#8a3220';
+      ctx.beginPath(); ctx.moveTo(-31, -10); ctx.lineTo(-20, -25); ctx.lineTo(20, -25); ctx.lineTo(31, -10); ctx.lineTo(20, 25); ctx.lineTo(-20, 25); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = e.color;
+      ctx.fillRect(-18, -18, 36, 32);
+      ctx.fillStyle = '#ffd94a';
+      ctx.beginPath(); ctx.arc(0, 0, 8, 0, Math.PI * 2); ctx.fill();
+    } else if (e.type === 'zig') {
+      ctx.fillStyle = e.color;
+      ctx.beginPath(); ctx.moveTo(0, 18); ctx.lineTo(-20, -8); ctx.lineTo(-8, -18); ctx.lineTo(8, -18); ctx.lineTo(20, -8); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#2a0f45';
+      ctx.beginPath(); ctx.arc(0, -2, 6, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.fillStyle = e.color;
+      ctx.beginPath(); ctx.moveTo(0, 19); ctx.lineTo(-22, -6); ctx.lineTo(-10, -19); ctx.lineTo(10, -19); ctx.lineTo(22, -6); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#0f3a20';
+      ctx.beginPath(); ctx.arc(0, -3, 6, 0, Math.PI * 2); ctx.fill();
+    }
+    // Barre de vie si blessé
+    if (e.hp < e.maxHp) {
+      ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(-e.w / 2, -e.h / 2 - 10, e.w, 4);
+      ctx.fillStyle = '#7ef29a'; ctx.fillRect(-e.w / 2, -e.h / 2 - 10, e.w * e.hp / e.maxHp, 4);
+    }
+    ctx.restore();
+  });
+}
+
+function drawHUD() {
+  ctx.textBaseline = 'top'; ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(14, 14, 230, 66, 12); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 24px sans-serif';
+  ctx.fillText('Score : ' + score, 26, 22);
+  ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 17px sans-serif';
+  ctx.fillText('🏆 ' + best + '   Vague : ' + wave, 26, 54);
+
+  // Vies (icônes vaisseau)
+  for (let i = 0; i < ship.lives; i++) {
+    const lx = W - 30 - i * 30, ly = 28;
+    ctx.fillStyle = '#66d9ff';
+    ctx.beginPath(); ctx.moveTo(lx, ly - 10); ctx.lineTo(lx + 8, ly + 8); ctx.lineTo(lx - 8, ly + 8); ctx.closePath(); ctx.fill();
+  }
+  // Jauge d'arme spéciale
+  if (ship.power > 0) {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; roundRect(W - 154, 48, 140, 22, 8); ctx.fill();
+    ctx.fillStyle = '#ffd94a'; ctx.font = 'bold 13px sans-serif';
+    ctx.fillText('ARME x' + (ship.power + 1), W - 146, 53);
+    const gw = 60;
+    ctx.fillStyle = 'rgba(255,255,255,0.2)'; roundRect(W - 66, 52, gw, 13, 5); ctx.fill();
+    ctx.fillStyle = '#ffd94a'; roundRect(W - 66, 52, gw * ship.powerT / 600, 13, 5); ctx.fill();
+  }
+
+  // Toasts
+  ctx.textAlign = 'center';
+  toasts.forEach((t, i) => {
+    ctx.globalAlpha = Math.min(1, t.life / 30);
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    const tw = ctx.measureText(t.text).width + 36;
+    roundRect(W / 2 - tw / 2, 120 + i * 42, tw, 34, 10); ctx.fill();
+    ctx.fillStyle = t.color;
+    ctx.fillText(t.text, W / 2, 126 + i * 42);
+    ctx.globalAlpha = 1;
+  });
+}
+
+function drawCentered(lines) {
+  ctx.fillStyle = 'rgba(4,6,15,0.75)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  lines.forEach(l => {
+    if (l.bg) {
+      ctx.font = l.font;
+      const w = ctx.measureText(l.text).width + 70;
+      ctx.fillStyle = l.bg; roundRect(W / 2 - w / 2, l.y - 26, w, 52, 14); ctx.fill();
+    }
+    ctx.fillStyle = l.color; ctx.font = l.font;
+    ctx.fillText(l.text, W / 2, l.y);
+  });
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0.5) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  drawBackground();
+
+  // Bonus
+  powerups.forEach(u => {
+    ctx.save(); ctx.translate(u.x, u.y); ctx.rotate(frame * 0.05);
+    ctx.fillStyle = u.kind === 'weapon' ? '#ffd94a' : '#7ef29a';
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) { const a = i * Math.PI / 3; ctx.lineTo(Math.cos(a) * 13, Math.sin(a) * 13); }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#05060f'; ctx.font = 'bold 13px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(u.kind === 'weapon' ? 'W' : '♥', 0, 1);
+    ctx.restore();
+  });
+
+  // Balles
+  bullets.forEach(b => {
+    const g = ctx.createLinearGradient(b.x, b.y - 10, b.x, b.y + 6);
+    g.addColorStop(0, 'rgba(102,217,255,0)'); g.addColorStop(0.6, '#66d9ff'); g.addColorStop(1, '#e8f7ff');
+    ctx.fillStyle = g;
+    ctx.fillRect(b.x - 2, b.y - 10, 4, 16);
+  });
+  enemyBullets.forEach(b => {
+    ctx.fillStyle = '#ff8866';
+    ctx.beginPath(); ctx.arc(b.x, b.y, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,136,102,0.3)';
+    ctx.beginPath(); ctx.arc(b.x, b.y, 8, 0, Math.PI * 2); ctx.fill();
+  });
+
+  drawEnemies();
+  drawShip();
+
+  // Particules
+  particles.forEach(p => {
+    ctx.globalAlpha = Math.min(1, p.life / 18);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.size, p.size);
+  });
+  ctx.globalAlpha = 1;
+
+  drawHUD();
+
+  if (state === STATE.MENU) {
+    drawCentered([
+      { text: 'SPACE SHOOTER', color: '#66d9ff', font: 'bold 58px sans-serif', y: 170 },
+      { text: 'Pilotez votre vaisseau, éliminez les ennemis et survivez aux vagues !', color: '#dfe6ff', font: '21px sans-serif', y: 235 },
+      { text: 'Flèches / WASD : se déplacer     Espace : tirer', color: '#aebadf', font: '19px sans-serif', y: 290 },
+      { text: 'Tactile : glissez pour piloter, maintenez pour tirer', color: '#aebadf', font: '16px sans-serif', y: 325 },
+      { text: 'Bonus : W = arme améliorée   ♥ = vie supplémentaire', color: '#ffd94a', font: '17px sans-serif', y: 360 },
+      { text: 'JOUER', color: '#05060f', bg: '#66d9ff', font: 'bold 26px sans-serif', y: 445 }
+    ]);
+  } else if (state === STATE.DEAD) {
+    drawCentered([
+      { text: 'VAISSEAU DÉTRUIT', color: '#ff6b6b', font: 'bold 54px sans-serif', y: 180 },
+      { text: 'Score : ' + score + '   •   Vague atteinte : ' + wave, color: '#fff', font: '28px sans-serif', y: 255 },
+      { text: score >= best && score > 0 ? '🏆 NOUVEAU RECORD !' : 'Record : ' + best, color: '#ffd94a', font: 'bold 22px sans-serif', y: 305 },
+      { text: frame - deadAt > 40 ? 'Rejouer' : '...', color: '#05060f', bg: '#7ef29a', font: 'bold 24px sans-serif', y: 430 }
+    ]);
+  }
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+// ---------- Boucle principale ----------
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
